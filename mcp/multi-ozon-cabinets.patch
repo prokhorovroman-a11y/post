@@ -1,0 +1,333 @@
+diff --git a/core/credentials.py b/core/credentials.py
+index 5489fe9..056b429 100644
+--- a/core/credentials.py
++++ b/core/credentials.py
+@@ -153,6 +153,38 @@ class CredentialStore:
+             "cabinets": sorted((svc.get("cabinets") or {}).keys()),
+         }
+ 
++    def complete_cabinets(self, service: str, fields: list[str]) -> dict[str, dict[str, str]]:
++        """Return every named cabinet that has a complete credential set.
++
++        This deliberately does not include the environment fallback: callers
++        that fan out requests need stable, user-visible names and must not
++        accidentally query the same account twice (once as a saved cabinet and
++        once as ``env``).  Secret values are returned only to in-process code;
++        MCP tools must never put this mapping in their response.
++        """
++        svc = self._load().get(service, {})
++        out: dict[str, dict[str, str]] = {}
++        for name, stored in (svc.get("cabinets") or {}).items():
++            creds = {f: stored.get(f, "") for f in fields}
++            if all(creds.values()):
++                out[name] = creds
++        return {name: out[name] for name in sorted(out)}
++
++    def named_cabinet(self, service: str, name: str,
++                      fields: list[str]) -> Optional[dict[str, str]]:
++        """Return a complete named credential set, without falling back to env.
++
++        An explicit cabinet request must never silently use another cabinet's
++        environment credentials.  This is particularly important for an agent
++        that has inferred a shop name from the user's conversation.
++        """
++        stored = ((self._load().get(service, {}).get("cabinets") or {})
++                  .get(name))
++        if not isinstance(stored, dict):
++            return None
++        creds = {f: stored.get(f, "") for f in fields}
++        return creds if all(creds.values()) else None
++
+     def add_cabinet(self, service: str, name: str, creds: dict,
+                     make_active: bool = True) -> None:
+         def apply(data: dict) -> None:
+diff --git a/ozon_mcp/server.py b/ozon_mcp/server.py
+index e84a1b5..48ea9bd 100644
+--- a/ozon_mcp/server.py
++++ b/ozon_mcp/server.py
+@@ -12,9 +12,11 @@ Run:
+ """
+ from __future__ import annotations
+ 
++import asyncio
+ import json
++import re
+ from pathlib import Path
+-from typing import Optional
++from typing import Any, Optional
+ 
+ from mcp.server.fastmcp import FastMCP
+ 
+@@ -69,6 +71,29 @@ def _j(obj) -> str:
+     return json.dumps(obj, ensure_ascii=False, indent=2, default=str)
+ 
+ 
++def _cabinet_or_error(cabinet: str) -> tuple[Optional[dict[str, str]], Optional[str]]:
++    """Resolve an explicitly requested cabinet without any silent fallback."""
++    if not cabinet.strip():
++        creds, source = client.config.resolve_creds()
++        missing = [field for field in OZON_CONFIG.fields if not creds.get(field)]
++        if missing:
++            return None, _j({"ok": False, "error": "missing_credentials",
++                             "missing_fields": missing})
++        return creds, source
++    creds = client.config.store.named_cabinet(
++        "ozon", cabinet.strip(), OZON_CONFIG.fields)
++    if creds is None:
++        known = client.config.store.list_cabinets("ozon")["cabinets"]
++        return None, _j({
++            "ok": False,
++            "error": "cabinet_not_ready",
++            "cabinet": cabinet,
++            "available_cabinets": known,
++            "message": "The requested cabinet is missing or has incomplete credentials.",
++        })
++    return creds, cabinet.strip()
++
++
+ # --------------------------------------------------------------------------
+ # Typed convenience tools — everyday workflows.
+ # --------------------------------------------------------------------------
+@@ -78,13 +103,14 @@ def _j(obj) -> str:
+                  "openWorldHint": True},
+ )
+ async def ozon_get_products(visibility: str = "ALL", limit: int = 100,
+-                            last_id: str = "") -> str:
++                            last_id: str = "", cabinet: str = "") -> str:
+     """List Ozon products (one page).
+ 
+     Args:
+         visibility: ALL | VISIBLE | INVISIBLE | ARCHIVED | IN_SALE ...
+         limit: page size (<=1000).
+         last_id: cursor from a previous page (empty for first page).
++        cabinet: saved cabinet name, e.g. "Tesar". Empty uses the default.
+     Returns JSON: {"ok": true, "data": {"result": {"items": [...], "last_id": "..."}}}.
+     For every product across pages use ozon_fetch_all with ozon_product_list.
+     """
+@@ -92,7 +118,12 @@ async def ozon_get_products(visibility: str = "ALL", limit: int = 100,
+     if last_id:
+         body["last_id"] = last_id
+     spec = catalog.get("ozon_product_list")
+-    return _j(await client.call_spec(spec, json_body=body))
++    creds, source = _cabinet_or_error(cabinet)
++    if creds is None:
++        return source or ""
++    result = await client.call_spec(spec, json_body=body, creds_override=creds)
++    result["cabinet"] = source
++    return _j(result)
+ 
+ 
+ @mcp.tool(
+@@ -101,20 +132,26 @@ async def ozon_get_products(visibility: str = "ALL", limit: int = 100,
+                  "openWorldHint": True},
+ )
+ async def ozon_get_stocks(visibility: str = "ALL", limit: int = 100,
+-                          last_id: str = "") -> str:
++                          last_id: str = "", cabinet: str = "") -> str:
+     """Get available + reserved stock per product (v4/product/info/stocks).
+ 
+     Args:
+         visibility: product visibility filter (default ALL).
+         limit: page size (<=1000).
+         last_id: cursor for pagination.
++        cabinet: saved cabinet name, e.g. "Tesar". Empty uses the default.
+     Returns JSON with stock per product (present, reserved) per warehouse type.
+     """
+     body = {"filter": {"visibility": visibility}, "limit": min(limit, 1000)}
+     if last_id:
+         body["last_id"] = last_id
+     spec = catalog.get("ozon_stocks_info")
+-    return _j(await client.call_spec(spec, json_body=body))
++    creds, source = _cabinet_or_error(cabinet)
++    if creds is None:
++        return source or ""
++    result = await client.call_spec(spec, json_body=body, creds_override=creds)
++    result["cabinet"] = source
++    return _j(result)
+ 
+ 
+ @mcp.tool(
+@@ -123,20 +160,150 @@ async def ozon_get_stocks(visibility: str = "ALL", limit: int = 100,
+                  "openWorldHint": True},
+ )
+ async def ozon_get_prices(visibility: str = "ALL", limit: int = 100,
+-                          cursor: str = "") -> str:
++                          cursor: str = "", cabinet: str = "") -> str:
+     """Get prices, commissions and price indexes per product (v5/product/info/prices).
+ 
+     Args:
+         visibility: product visibility filter (default ALL).
+         limit: page size (<=1000).
+         cursor: pagination cursor from a previous response.
++        cabinet: saved cabinet name, e.g. "Tesar". Empty uses the default.
+     Returns JSON with price, marketing_seller_price, min_price, commissions, price_indexes.
+     """
+     body = {"filter": {"visibility": visibility}, "limit": min(limit, 1000)}
+     if cursor:
+         body["cursor"] = cursor
+     spec = catalog.get("ozon_prices_get")
+-    return _j(await client.call_spec(spec, json_body=body))
++    creds, source = _cabinet_or_error(cabinet)
++    if creds is None:
++        return source or ""
++    result = await client.call_spec(spec, json_body=body, creds_override=creds)
++    result["cabinet"] = source
++    return _j(result)
++
++
++def _items(response: dict[str, Any]) -> list[dict[str, Any]]:
++    """Extract Ozon list items without making response shape part of the tool."""
++    data = response.get("data") or {}
++    result = data.get("result") or data
++    items = result.get("items") or data.get("items") or []
++    return [item for item in items if isinstance(item, dict)]
++
++
++def _normalise(value: Any) -> str:
++    return re.sub(r"\\s+", " ", str(value or "").casefold()).strip()
++
++
++async def _prices_in_cabinet(name: str, creds: dict[str, str], query: str,
++                             limit: int) -> dict[str, Any]:
++    """Read product names and current prices for one explicitly named cabinet."""
++    products_spec = catalog.get("ozon_product_list")
++    info_spec = catalog.get("ozon_product_info_list")
++    prices_spec = catalog.get("ozon_prices_get")
++    product_list = await client.call_spec(
++        products_spec,
++        json_body={"filter": {"visibility": "ALL"}, "limit": limit},
++        creds_override=creds,
++    )
++    if not product_list.get("ok"):
++        return {"cabinet": name, "ok": False, "error": product_list.get("error")}
++
++    product_ids = [item.get("product_id") for item in _items(product_list)
++                   if item.get("product_id") is not None]
++    if not product_ids:
++        return {"cabinet": name, "ok": True, "items": []}
++
++    product_info = await client.call_spec(
++        info_spec,
++        json_body={"offer_id": [], "product_id": product_ids, "sku": []},
++        creds_override=creds,
++    )
++    if not product_info.get("ok"):
++        return {"cabinet": name, "ok": False, "error": product_info.get("error")}
++
++    needle = _normalise(query)
++    details = {
++        str(item.get("id") or item.get("product_id")): item
++        for item in _items(product_info)
++    }
++    selected: dict[str, dict[str, Any]] = {}
++    for product_id, detail in details.items():
++        searchable = " ".join((
++            _normalise(detail.get("name")),
++            _normalise(detail.get("offer_id")),
++            _normalise(detail.get("sku")),
++        ))
++        if not needle or needle in searchable:
++            selected[product_id] = detail
++    if not selected:
++        return {"cabinet": name, "ok": True, "items": []}
++
++    prices = await client.call_spec(
++        prices_spec,
++        json_body={"filter": {"visibility": "ALL"}, "limit": limit},
++        creds_override=creds,
++    )
++    if not prices.get("ok"):
++        return {"cabinet": name, "ok": False, "error": prices.get("error")}
++
++    rows = []
++    for price in _items(prices):
++        product_id = str(price.get("product_id"))
++        detail = selected.get(product_id)
++        if not detail:
++            continue
++        rows.append({
++            "cabinet": name,
++            "product_id": price.get("product_id"),
++            "offer_id": price.get("offer_id") or detail.get("offer_id"),
++            "name": detail.get("name"),
++            "price": price.get("price"),
++            "old_price": price.get("old_price"),
++            "marketing_price": price.get("marketing_seller_price"),
++            "currency": price.get("currency_code", "RUB"),
++        })
++    return {"cabinet": name, "ok": True, "items": rows}
++
++
++@mcp.tool(
++    name="ozon_find_prices_all_cabinets",
++    annotations={"title": "Ozon prices across all cabinets", "readOnlyHint": True,
++                 "openWorldHint": True},
++)
++async def ozon_find_prices_all_cabinets(query: str, limit_per_cabinet: int = 1000) -> str:
++    """Find current prices in every saved Ozon cabinet, without switching active cabinet.
++
++    Example: query="отбеливатель 5 кг". The tool reads every fully configured
++    named Ozon cabinet and returns one combined list with the cabinet name on
++    every row. It never changes prices, stock or any other marketplace data.
++    Environment-only credentials are intentionally excluded: save that account
++    first with ozon_add_cabinet so its name is unambiguous in the result.
++    """
++    limit = max(1, min(int(limit_per_cabinet), 1000))
++    cabinets = client.config.store.complete_cabinets("ozon", OZON_CONFIG.fields)
++    if not cabinets:
++        return _j({
++            "ok": False,
++            "error": "no_saved_cabinets",
++            "message": "Save named Ozon cabinets first with ozon_add_cabinet.",
++        })
++    per_cabinet = await asyncio.gather(*(
++        _prices_in_cabinet(name, creds, query, limit)
++        for name, creds in cabinets.items()
++    ))
++    rows = [row for result in per_cabinet for row in result.get("items", [])]
++    failures = [
++        {"cabinet": result["cabinet"], "error": result.get("error")}
++        for result in per_cabinet if not result.get("ok")
++    ]
++    return _j({
++        "ok": not failures,
++        "query": query,
++        "checked_cabinets": list(cabinets),
++        "items": rows,
++        "failures": failures,
++        "read_only": True,
++    })
+ 
+ 
+ @mcp.tool(
+diff --git a/tests/test_credentials_hardening.py b/tests/test_credentials_hardening.py
+index 5914464..2e03394 100644
+--- a/tests/test_credentials_hardening.py
++++ b/tests/test_credentials_hardening.py
+@@ -87,3 +87,26 @@ def test_sequential_writes_from_two_instances_preserve_both(tmp_path):
+     # b must have re-read a's write before saving, not clobbered it.
+     names = CredentialStore(path=p).list_cabinets("ozon")["cabinets"]
+     assert names == ["one", "two"]
++
++
++def test_complete_cabinets_excludes_partial_credentials(tmp_path):
++    s = _store(tmp_path)
++    s.add_cabinet("ozon", "ready", {"client_id": "1", "api_key": "k"})
++    s.add_cabinet("ozon", "partial", {"client_id": "2", "api_key": ""},
++                  make_active=False)
++
++    assert s.complete_cabinets("ozon", ["client_id", "api_key"]) == {
++        "ready": {"client_id": "1", "api_key": "k"},
++    }
++
++
++def test_named_cabinet_never_falls_back_to_another_or_env(tmp_path, monkeypatch):
++    s = _store(tmp_path)
++    s.add_cabinet("ozon", "one", {"client_id": "1", "api_key": "k"})
++    monkeypatch.setenv("OZON_CLIENT_ID", "env-id")
++    monkeypatch.setenv("OZON_API_KEY", "env-key")
++
++    assert s.named_cabinet("ozon", "one", ["client_id", "api_key"]) == {
++        "client_id": "1", "api_key": "k",
++    }
++    assert s.named_cabinet("ozon", "missing", ["client_id", "api_key"]) is None
